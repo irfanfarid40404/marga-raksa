@@ -133,31 +133,18 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
         final uvRow = hasUv ? image.planes[1].bytesPerRow : null;
         final uvStride = hasUv ? (image.planes[1].bytesPerPixel ?? 1) : 1;
 
-        final laneRes =
-            await _unetLaneDetector.detectFromYuv(
-              yBytes: image.planes[0].bytes,
-              width: image.width,
-              height: image.height,
-              yBytesPerRow: image.planes[0].bytesPerRow,
-              sensorOrientation: sensorRot,
-              isLandscape: _isLandscape,
-              uBytes: uBytes,
-              vBytes: vBytes,
-              uvBytesPerRow: uvRow,
-              uvPixelStride: uvStride,
-            ) ??
-            _laneAnalyzer.analyzeYuvFrame(
-              yBytes: image.planes[0].bytes,
-              width: image.width,
-              height: image.height,
-              yBytesPerRow: image.planes[0].bytesPerRow,
-              sensorOrientation: sensorRot,
-              isLandscape: _isLandscape,
-              uBytes: uBytes,
-              vBytes: vBytes,
-              uvBytesPerRow: uvRow,
-              uvPixelStride: uvStride,
-            );
+        final laneRes = _laneAnalyzer.analyzeYuvFrame(
+          yBytes: image.planes[0].bytes,
+          width: image.width,
+          height: image.height,
+          yBytesPerRow: image.planes[0].bytesPerRow,
+          sensorOrientation: sensorRot,
+          isLandscape: _isLandscape,
+          uBytes: uBytes,
+          vBytes: vBytes,
+          uvBytesPerRow: uvRow,
+          uvPixelStride: uvStride,
+        );
         if (mounted) {
           setState(() => _laneResult = laneRes);
           if (widget.appSettings.laneDepartureAlert &&
@@ -253,12 +240,12 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
       }
 
       if (rgbaData != null) {
-        final laneRes = await _unetLaneDetector.detectFromRgba(
+        final laneRes = _laneAnalyzer.analyzeRgbaFrame(
           rgbaBytes: rgbaData.buffer.asUint8List(),
           width: w,
           height: h,
         );
-        if (laneRes != null && mounted) {
+        if (mounted) {
           setState(() => _laneResult = laneRes);
           if (widget.appSettings.laneDepartureAlert &&
               laneRes.status != LaneStatus.normal) {
@@ -1234,39 +1221,78 @@ class _LaneDetectionOverlayPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final leftPts = result.leftCurve.map((p) => _mapPoint(p, size)).toList();
-    final rightPts = result.rightCurve.map((p) => _mapPoint(p, size)).toList();
+    final midPts = result.rightCurve.map((p) => _mapPoint(p, size)).toList();
+    final outerRightPts = result.outerRightCurve
+        .map((p) => _mapPoint(p, size))
+        .toList();
 
-    if (leftPts.length < 2 || rightPts.length < 2) return;
+    if (leftPts.length < 2 || midPts.length < 2) return;
 
-    final color = result.status == LaneStatus.normal
-        ? AppColors.primary
-        : AppColors.warning;
+    final isWarning = result.status != LaneStatus.normal;
+    // Warna area Jalur Kiri (hijau seperti finanrl/road-detection1, atau kuning/merah saat keluar jalur)
+    final leftLaneFill = isWarning
+        ? AppColors.warning.withValues(alpha: 0.28)
+        : const Color(0xFF00DC00).withValues(alpha: 0.24);
 
-    final poly = Path()..moveTo(leftPts.first.dx, leftPts.first.dy);
-    for (int i = 1; i < leftPts.length; i++) {
-      poly.lineTo(leftPts[i].dx, leftPts[i].dy);
-    }
-    for (int i = rightPts.length - 1; i >= 0; i--) {
-      poly.lineTo(rightPts[i].dx, rightPts[i].dy);
-    }
-    poly.close();
-
+    final leftPoly = _buildPolygonPath(leftPts, midPts);
     canvas.drawPath(
-      poly,
+      leftPoly,
       Paint()
-        ..color = color.withValues(alpha: 0.18)
+        ..color = leftLaneFill
         ..style = PaintingStyle.fill,
     );
 
-    final linePaint = Paint()
-      ..color = color
-      ..strokeWidth = 3.5
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..style = PaintingStyle.stroke;
+    // Label "JALUR KIRI" di tengah area jalur kiri
+    final midIdx = leftPts.length ~/ 2;
+    final labelCenter = Offset(
+      (leftPts[midIdx].dx + midPts[midIdx].dx) * 0.5,
+      (leftPts[midIdx].dy + midPts[midIdx].dy) * 0.5,
+    );
+    _drawLaneLabel(canvas, 'JALUR KIRI', labelCenter, size);
 
-    canvas.drawPath(_buildSmoothPath(leftPts), linePaint);
-    canvas.drawPath(_buildSmoothPath(rightPts), linePaint);
+    // Area Jalur Kanan (merah transparan) jika marka tepi kanan terdeteksi
+    if (result.outerRightDetected && outerRightPts.length >= 2) {
+      final rightPoly = _buildPolygonPath(midPts, outerRightPts);
+      canvas.drawPath(
+        rightPoly,
+        Paint()
+          ..color = const Color(0xFFFF4560).withValues(alpha: 0.22)
+          ..style = PaintingStyle.fill,
+      );
+      final rMidIdx = midPts.length ~/ 2;
+      final rightLabelCenter = Offset(
+        (midPts[rMidIdx].dx + outerRightPts[rMidIdx].dx) * 0.5,
+        (midPts[rMidIdx].dy + outerRightPts[rMidIdx].dy) * 0.5,
+      );
+      _drawLaneLabel(canvas, 'JALUR KANAN', rightLabelCenter, size);
+    }
+
+    // Garis batas kiri (Cyan #00EBFF)
+    const leftEdgeColor = Color(0xFF00EBFF);
+    // Garis marka tengah (Kuning #FFD600)
+    const midEdgeColor = Color(0xFFFFD600);
+    // Garis batas kanan (Magenta #FF00FF)
+    const rightEdgeColor = Color(0xFFFF00FF);
+
+    _drawCurveWithPoints(
+      canvas,
+      leftPts,
+      isWarning && result.status == LaneStatus.warningLeft
+          ? AppColors.error
+          : leftEdgeColor,
+      3.5,
+    );
+    _drawCurveWithPoints(
+      canvas,
+      midPts,
+      isWarning && result.status == LaneStatus.warningRight
+          ? AppColors.error
+          : midEdgeColor,
+      3.5,
+    );
+    if (result.outerRightDetected && outerRightPts.length >= 2) {
+      _drawCurveWithPoints(canvas, outerRightPts, rightEdgeColor, 3.0);
+    }
 
     final centerX = size.width * 0.5;
     final dashPaint = Paint()
@@ -1309,8 +1335,70 @@ class _LaneDetectionOverlayPainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      tp.paint(canvas, Offset(rect.left, (rect.top - 16).clamp(0.0, size.height)));
+      tp.paint(
+        canvas,
+        Offset(rect.left, (rect.top - 16).clamp(0.0, size.height)),
+      );
     }
+  }
+
+  Path _buildPolygonPath(List<Offset> leftPts, List<Offset> rightPts) {
+    final poly = Path()..moveTo(leftPts.first.dx, leftPts.first.dy);
+    for (int i = 1; i < leftPts.length; i++) {
+      poly.lineTo(leftPts[i].dx, leftPts[i].dy);
+    }
+    for (int i = rightPts.length - 1; i >= 0; i--) {
+      poly.lineTo(rightPts[i].dx, rightPts[i].dy);
+    }
+    poly.close();
+    return poly;
+  }
+
+  void _drawCurveWithPoints(
+    Canvas canvas,
+    List<Offset> pts,
+    Color color,
+    double width,
+  ) {
+    canvas.drawPath(
+      _buildSmoothPath(pts),
+      Paint()
+        ..color = color
+        ..strokeWidth = width
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke,
+    );
+    final dotPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.85)
+      ..style = PaintingStyle.fill;
+    for (int i = 1; i < pts.length - 1; i += 2) {
+      canvas.drawCircle(pts[i], 2.4, dotPaint);
+    }
+  }
+
+  void _drawLaneLabel(
+    Canvas canvas,
+    String text,
+    Offset center,
+    Size canvasSize,
+  ) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: Colors.white.withValues(alpha: 0.90),
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.8,
+          shadows: const [Shadow(color: Colors.black87, blurRadius: 4)],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final x = (center.dx - tp.width * 0.5).clamp(8.0, canvasSize.width - tp.width - 8.0);
+    final y = (center.dy - tp.height * 0.5).clamp(8.0, canvasSize.height - tp.height - 8.0);
+    tp.paint(canvas, Offset(x, y));
   }
 
   Path _buildSmoothPath(List<Offset> pts) {
